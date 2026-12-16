@@ -43,6 +43,24 @@ TsncReal tsncGetGradient(RWStructuredBuffer<TsncGradientData> gradientData, Tsnc
     return asfloat(gradientData[index].gradient);
 }
 
+void tsncAtomicAddGlobalGradient(RWStructuredBuffer<TsncGradientData> gradientData, TsncUInt32 index, TsncReal value)
+{
+    if (value == (TsncReal)0.0f)
+        return;
+
+    TsncUInt32 expectedGradient = gradientData[index].gradient;
+
+    for (;;)
+    {
+        TsncUInt32 originalGradient;
+        InterlockedCompareExchange(gradientData[index].gradient, expectedGradient, asuint(asfloat(expectedGradient) + value), originalGradient);
+        if (originalGradient == expectedGradient)
+            break;
+
+        expectedGradient = originalGradient;
+    }
+}
+
 void tsncStoreGradient(RWStructuredBuffer<TsncGradientData> gradientData, TsncUInt32 index, TsncReal value)
 {
     TsncUInt32x4 matchMask  = WaveMatch(index);
@@ -51,20 +69,30 @@ void tsncStoreGradient(RWStructuredBuffer<TsncGradientData> gradientData, TsncUI
     TsncReal     groupTotal = WaveMultiPrefixSum(value, matchMask) + value;
 
     if (groupRank == groupCount - 1u)
+        tsncAtomicAddGlobalGradient(gradientData, index, groupTotal);
+}
+
+#if defined(TSNC_ENTRY_BACKWARD)
+groupshared TsncUInt32 gs_tsncGroupGrad[TSNC_MAX_LAYER_SIZE];
+
+void tsncAtomicAddGroupGradient(TsncUInt32 slot, TsncReal value)
+{
+    if (value == (TsncReal)0.0f)
+        return;
+
+    TsncUInt32 expectedGradient = gs_tsncGroupGrad[slot];
+
+    for (;;)
     {
-        TsncUInt32 expectedGradient = gradientData[index].gradient;
+        TsncUInt32 originalGradient;
+        InterlockedCompareExchange(gs_tsncGroupGrad[slot], expectedGradient, asuint(asfloat(expectedGradient) + value), originalGradient);
+        if (originalGradient == expectedGradient)
+            break;
 
-        for (;;)
-        {
-            TsncUInt32 originalGradient;
-            InterlockedCompareExchange(gradientData[index].gradient, expectedGradient, asuint(asfloat(expectedGradient) + groupTotal), originalGradient);
-            if (originalGradient == expectedGradient)
-                break;
-
-            expectedGradient = originalGradient;
-        }
+        expectedGradient = originalGradient;
     }
 }
+#endif
 
 TsncReal tsncSigmoid(TsncReal value)
 {
@@ -326,72 +354,148 @@ void tsncModelForward(RWStructuredBuffer<TsncGradientData> modelLayer0Data,
     tsncModelLayer2Forward(modelLayer2Data, hiddenLayer1, outputChannels);
 }
 
+#if defined(TSNC_ENTRY_BACKWARD)
 void tsncModelLayer2Backward(RWStructuredBuffer<TsncGradientData> modelLayerData,
                              TsncReal inputChannels[TSNC_MODEL_LAYER2_IN],
                              TsncReal outputGradient[TSNC_MODEL_LAYER2_OUT],
-                             out TsncReal inputGradient[TSNC_MODEL_LAYER2_IN])
+                             out TsncReal inputGradient[TSNC_MODEL_LAYER2_IN],
+                             TsncUInt32 groupIndex)
 {
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER2_IN; ++inputIndex)
         inputGradient[inputIndex] = (TsncReal)0.0f;
 
+    if (groupIndex < TSNC_MODEL_LAYER2_OUT)
+        gs_tsncGroupGrad[groupIndex] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER2_OUT; ++outputIndex)
-        tsncStoreGradient(modelLayerData, TSNC_MODEL_LAYER2_IN * TSNC_MODEL_LAYER2_OUT + outputIndex, outputGradient[outputIndex]);
+    {
+        TsncReal waveSum = WaveActiveSum(outputGradient[outputIndex]);
+        if (WaveIsFirstLane())
+            tsncAtomicAddGroupGradient(outputIndex, waveSum);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex < TSNC_MODEL_LAYER2_OUT)
+        tsncAtomicAddGlobalGradient(modelLayerData, TSNC_MODEL_LAYER2_IN * TSNC_MODEL_LAYER2_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
 
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER2_IN; ++inputIndex)
     {
+        if (groupIndex < TSNC_MODEL_LAYER2_OUT)
+            gs_tsncGroupGrad[groupIndex] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
         for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER2_OUT; ++outputIndex)
         {
             TsncUInt32 weightIndex = inputIndex * TSNC_MODEL_LAYER2_OUT + outputIndex;
             TsncReal   weight      = modelLayerData[weightIndex].value;
-            tsncStoreGradient(modelLayerData, weightIndex, outputGradient[outputIndex] * inputChannels[inputIndex]);
+            TsncReal   waveSum     = WaveActiveSum(outputGradient[outputIndex] * inputChannels[inputIndex]);
+            if (WaveIsFirstLane())
+                tsncAtomicAddGroupGradient(outputIndex, waveSum);
             inputGradient[inputIndex] = mad(weight, outputGradient[outputIndex], inputGradient[inputIndex]);
         }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (groupIndex < TSNC_MODEL_LAYER2_OUT)
+            tsncAtomicAddGlobalGradient(modelLayerData, inputIndex * TSNC_MODEL_LAYER2_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
     }
 }
 
 void tsncModelLayer1Backward(RWStructuredBuffer<TsncGradientData> modelLayerData,
                              TsncReal inputChannels[TSNC_MODEL_LAYER1_IN],
                              TsncReal outputGradient[TSNC_MODEL_LAYER1_OUT],
-                             out TsncReal inputGradient[TSNC_MODEL_LAYER1_IN])
+                             out TsncReal inputGradient[TSNC_MODEL_LAYER1_IN],
+                             TsncUInt32 groupIndex)
 {
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER1_IN; ++inputIndex)
         inputGradient[inputIndex] = (TsncReal)0.0f;
 
+    if (groupIndex < TSNC_MODEL_LAYER1_OUT)
+        gs_tsncGroupGrad[groupIndex] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER1_OUT; ++outputIndex)
-        tsncStoreGradient(modelLayerData, TSNC_MODEL_LAYER1_IN * TSNC_MODEL_LAYER1_OUT + outputIndex, outputGradient[outputIndex]);
+    {
+        TsncReal waveSum = WaveActiveSum(outputGradient[outputIndex]);
+        if (WaveIsFirstLane())
+            tsncAtomicAddGroupGradient(outputIndex, waveSum);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex < TSNC_MODEL_LAYER1_OUT)
+        tsncAtomicAddGlobalGradient(modelLayerData, TSNC_MODEL_LAYER1_IN * TSNC_MODEL_LAYER1_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
 
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER1_IN; ++inputIndex)
     {
+        if (groupIndex < TSNC_MODEL_LAYER1_OUT)
+            gs_tsncGroupGrad[groupIndex] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
         for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER1_OUT; ++outputIndex)
         {
             TsncUInt32 weightIndex = inputIndex * TSNC_MODEL_LAYER1_OUT + outputIndex;
             TsncReal   weight      = modelLayerData[weightIndex].value;
-            tsncStoreGradient(modelLayerData, weightIndex, outputGradient[outputIndex] * inputChannels[inputIndex]);
+            TsncReal   waveSum     = WaveActiveSum(outputGradient[outputIndex] * inputChannels[inputIndex]);
+            if (WaveIsFirstLane())
+                tsncAtomicAddGroupGradient(outputIndex, waveSum);
             inputGradient[inputIndex] = mad(weight, outputGradient[outputIndex], inputGradient[inputIndex]);
         }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (groupIndex < TSNC_MODEL_LAYER1_OUT)
+            tsncAtomicAddGlobalGradient(modelLayerData, inputIndex * TSNC_MODEL_LAYER1_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
     }
 }
 
 void tsncModelLayer0Backward(RWStructuredBuffer<TsncGradientData> modelLayerData,
                              TsncReal inputChannels[TSNC_MODEL_LAYER0_IN],
                              TsncReal outputGradient[TSNC_MODEL_LAYER0_OUT],
-                             out TsncReal inputGradient[TSNC_MODEL_LAYER0_IN])
+                             out TsncReal inputGradient[TSNC_MODEL_LAYER0_IN],
+                             TsncUInt32 groupIndex)
 {
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER0_IN; ++inputIndex)
         inputGradient[inputIndex] = (TsncReal)0.0f;
 
+    if (groupIndex < TSNC_MODEL_LAYER0_OUT)
+        gs_tsncGroupGrad[groupIndex] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER0_OUT; ++outputIndex)
-        tsncStoreGradient(modelLayerData, TSNC_MODEL_LAYER0_IN * TSNC_MODEL_LAYER0_OUT + outputIndex, outputGradient[outputIndex]);
+    {
+        TsncReal waveSum = WaveActiveSum(outputGradient[outputIndex]);
+        if (WaveIsFirstLane())
+            tsncAtomicAddGroupGradient(outputIndex, waveSum);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex < TSNC_MODEL_LAYER0_OUT)
+        tsncAtomicAddGlobalGradient(modelLayerData, TSNC_MODEL_LAYER0_IN * TSNC_MODEL_LAYER0_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
 
     for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER0_IN; ++inputIndex)
     {
+        if (groupIndex < TSNC_MODEL_LAYER0_OUT)
+            gs_tsncGroupGrad[groupIndex] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
         for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER0_OUT; ++outputIndex)
         {
             TsncUInt32 weightIndex = inputIndex * TSNC_MODEL_LAYER0_OUT + outputIndex;
             TsncReal   weight      = modelLayerData[weightIndex].value;
-            tsncStoreGradient(modelLayerData, weightIndex, outputGradient[outputIndex] * inputChannels[inputIndex]);
+            TsncReal   waveSum     = WaveActiveSum(outputGradient[outputIndex] * inputChannels[inputIndex]);
+            if (WaveIsFirstLane())
+                tsncAtomicAddGroupGradient(outputIndex, waveSum);
             inputGradient[inputIndex] = mad(weight, outputGradient[outputIndex], inputGradient[inputIndex]);
         }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (groupIndex < TSNC_MODEL_LAYER0_OUT)
+            tsncAtomicAddGlobalGradient(modelLayerData, inputIndex * TSNC_MODEL_LAYER0_OUT + groupIndex, asfloat(gs_tsncGroupGrad[groupIndex]));
     }
 }
 
@@ -400,7 +504,8 @@ void tsncModelBackward(RWStructuredBuffer<TsncGradientData> modelLayer0Data,
                        RWStructuredBuffer<TsncGradientData> modelLayer2Data,
                        TsncReal inputChannels[TSNC_MODEL_LAYER0_IN],
                        TsncReal outputGradient[TSNC_MODEL_LAYER2_OUT],
-                       out TsncReal inputGradient[TSNC_MODEL_LAYER0_IN])
+                       out TsncReal inputGradient[TSNC_MODEL_LAYER0_IN],
+                       TsncUInt32 groupIndex)
 {
     TsncReal hiddenLayer0PreActivation[TSNC_MODEL_LAYER0_OUT];
     TsncReal hiddenLayer0[TSNC_MODEL_LAYER0_OUT];
@@ -415,17 +520,18 @@ void tsncModelBackward(RWStructuredBuffer<TsncGradientData> modelLayer0Data,
     TsncReal hiddenLayer1PreActivationGradient[TSNC_MODEL_LAYER1_OUT];
     TsncReal hiddenLayer0Gradient[TSNC_MODEL_LAYER1_IN];
     TsncReal hiddenLayer0PreActivationGradient[TSNC_MODEL_LAYER0_OUT];
-    tsncModelLayer2Backward(modelLayer2Data, hiddenLayer1, outputGradient, hiddenLayer1Gradient);
+    tsncModelLayer2Backward(modelLayer2Data, hiddenLayer1, outputGradient, hiddenLayer1Gradient, groupIndex);
 
     for (TsncUInt32 channelIndex = 0u; channelIndex < TSNC_MODEL_LAYER1_OUT; ++channelIndex)
         hiddenLayer1PreActivationGradient[channelIndex] = hiddenLayer1Gradient[channelIndex] * tsncActivationDerivative(hiddenLayer1PreActivation[channelIndex]);
 
-    tsncModelLayer1Backward(modelLayer1Data, hiddenLayer0, hiddenLayer1PreActivationGradient, hiddenLayer0Gradient);
+    tsncModelLayer1Backward(modelLayer1Data, hiddenLayer0, hiddenLayer1PreActivationGradient, hiddenLayer0Gradient, groupIndex);
 
     for (TsncUInt32 channelIndex = 0u; channelIndex < TSNC_MODEL_LAYER0_OUT; ++channelIndex)
         hiddenLayer0PreActivationGradient[channelIndex] = hiddenLayer0Gradient[channelIndex] * tsncActivationDerivative(hiddenLayer0PreActivation[channelIndex]);
 
-    tsncModelLayer0Backward(modelLayer0Data, inputChannels, hiddenLayer0PreActivationGradient, inputGradient);
+    tsncModelLayer0Backward(modelLayer0Data, inputChannels, hiddenLayer0PreActivationGradient, inputGradient, groupIndex);
 }
+#endif
 
 #endif

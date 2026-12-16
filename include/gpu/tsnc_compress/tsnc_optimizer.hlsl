@@ -76,74 +76,96 @@ TsncReal tsncLossDerivative(TsncReal difference)
 }
 
 [numthreads(16, 16, 1)]
-void backward(TsncUInt32x3 dispatchThreadId : SV_DispatchThreadID)
+void backward(TsncUInt32x3 dispatchThreadId : SV_DispatchThreadID, TsncUInt32 groupIndex : SV_GroupIndex)
 {
-    TsncUInt32 randomStateIndex = dispatchThreadId.y * dispatchDimensions.x + dispatchThreadId.x;
-    TsncUInt32 randomState      = randomStateBuffer[randomStateIndex];
-    randomStateBuffer[randomStateIndex] = tsncNextRandom(randomState);
+    const bool inBounds = all(dispatchThreadId.xy < dispatchDimensions);
 
-    TsncFloat2 textureCoordinates = (TsncFloat2(dispatchThreadId.xy) + TsncFloat2(tsncNextRandomFloat(randomState), tsncNextRandomFloat(randomState))) / TsncFloat2(dispatchDimensions);
-    TsncReal   mipLevel           = pow(tsncNextRandomFloat(randomState), (TsncReal)4.0f) * maximumMipLevel;
-
-    TsncFloat3 packedTarget0 = targetTexture0.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
-    TsncFloat3 packedTarget1 = targetTexture1.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
-#if TSNC_MODEL_LAYER2_OUT > 6
-    TsncFloat3 packedTarget2 = targetTexture2.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
-#endif
-#if TSNC_MODEL_LAYER2_OUT > 9
-    TsncFloat3 packedTarget3 = targetTexture3.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
-#endif
+    TsncFloat2 textureCoordinates = TsncFloat2(0.0f, 0.0f);
+    TsncReal   mipLevel           = (TsncReal)0.0f;
 
     TsncReal inputChannels[TSNC_MODEL_LAYER0_IN];
-    TsncFloat3 latentSample0 = tsncSampleLatentTrilinear(latent0GradientData, latent0MipDimensions, latent0MipOffsets, latentTextureConstants[0], textureCoordinates, mipLevel);
-    TsncFloat3 latentSample1 = tsncSampleLatentTrilinear(latent1GradientData, latent1MipDimensions, latent1MipOffsets, latentTextureConstants[1], textureCoordinates, mipLevel);
-    TsncFloat3 latentSample2 = tsncSampleLatentTrilinear(latent2GradientData, latent2MipDimensions, latent2MipOffsets, latentTextureConstants[2], textureCoordinates, mipLevel);
-    TsncFloat3 latentSample3 = tsncSampleLatentTrilinear(latent3GradientData, latent3MipDimensions, latent3MipOffsets, latentTextureConstants[3], textureCoordinates, mipLevel);
-    inputChannels[0] = latentSample0.x;
-    inputChannels[1] = latentSample0.y;
-    inputChannels[2] = latentSample0.z;
-    inputChannels[3] = latentSample1.x;
-    inputChannels[4] = latentSample1.y;
-    inputChannels[5] = latentSample1.z;
-    inputChannels[6] = latentSample2.x;
-    inputChannels[7] = latentSample2.y;
-    inputChannels[8] = latentSample2.z;
-    inputChannels[9] = latentSample3.x;
-    inputChannels[10] = latentSample3.y;
-    inputChannels[11] = latentSample3.z;
+    [unroll]
+    for (TsncUInt32 inputIndex = 0u; inputIndex < TSNC_MODEL_LAYER0_IN; ++inputIndex)
+        inputChannels[inputIndex] = (TsncReal)0.0f;
 
-    TsncReal targetChannels[TSNC_MODEL_LAYER2_OUT];
-    targetChannels[0] = packedTarget0.x;
-    targetChannels[1] = packedTarget0.y;
-    targetChannels[2] = packedTarget0.z;
-    targetChannels[3] = packedTarget1.x;
-    targetChannels[4] = packedTarget1.y;
-    targetChannels[5] = packedTarget1.z;
-#if TSNC_MODEL_LAYER2_OUT > 6
-    targetChannels[6] = packedTarget2.x;
-    targetChannels[7] = packedTarget2.y;
-    targetChannels[8] = packedTarget2.z;
-#endif
-#if TSNC_MODEL_LAYER2_OUT > 9
-    targetChannels[9] = packedTarget3.x;
-    targetChannels[10] = packedTarget3.y;
-    targetChannels[11] = packedTarget3.z;
-#endif
-
-    TsncReal outputChannels[TSNC_MODEL_LAYER2_OUT];
     TsncReal outputGradient[TSNC_MODEL_LAYER2_OUT];
-    tsncModelForward(modelLayer0GradientData, modelLayer1GradientData, modelLayer2GradientData, inputChannels, outputChannels);
-
     [unroll]
     for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER2_OUT; ++outputIndex)
-        outputGradient[outputIndex] = tsncLossDerivative(outputChannels[outputIndex] - targetChannels[outputIndex]) * lossScales[outputIndex / 4u][outputIndex % 4u];
+        outputGradient[outputIndex] = (TsncReal)0.0f;
 
+    if (inBounds)
+    {
+        TsncUInt32 randomStateIndex         = dispatchThreadId.y * dispatchDimensions.x + dispatchThreadId.x;
+        TsncUInt32 randomState              = randomStateBuffer[randomStateIndex];
+        randomStateBuffer[randomStateIndex] = tsncNextRandom(randomState);
+
+        textureCoordinates = (TsncFloat2(dispatchThreadId.xy) + TsncFloat2(tsncNextRandomFloat(randomState), tsncNextRandomFloat(randomState))) / TsncFloat2(dispatchDimensions);
+        mipLevel           = pow(tsncNextRandomFloat(randomState), (TsncReal)4.0f) * maximumMipLevel;
+
+        TsncFloat3 packedTarget0 = targetTexture0.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
+        TsncFloat3 packedTarget1 = targetTexture1.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
+#if TSNC_MODEL_LAYER2_OUT > 6
+        TsncFloat3 packedTarget2 = targetTexture2.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
+#endif
+#if TSNC_MODEL_LAYER2_OUT > 9
+        TsncFloat3 packedTarget3 = targetTexture3.SampleLevel(linearSampler, textureCoordinates, mipLevel).xyz;
+#endif
+
+        TsncFloat3 latentSample0 = tsncSampleLatentTrilinear(latent0GradientData, latent0MipDimensions, latent0MipOffsets, latentTextureConstants[0], textureCoordinates, mipLevel);
+        TsncFloat3 latentSample1 = tsncSampleLatentTrilinear(latent1GradientData, latent1MipDimensions, latent1MipOffsets, latentTextureConstants[1], textureCoordinates, mipLevel);
+        TsncFloat3 latentSample2 = tsncSampleLatentTrilinear(latent2GradientData, latent2MipDimensions, latent2MipOffsets, latentTextureConstants[2], textureCoordinates, mipLevel);
+        TsncFloat3 latentSample3 = tsncSampleLatentTrilinear(latent3GradientData, latent3MipDimensions, latent3MipOffsets, latentTextureConstants[3], textureCoordinates, mipLevel);
+        inputChannels[0]         = latentSample0.x;
+        inputChannels[1]         = latentSample0.y;
+        inputChannels[2]         = latentSample0.z;
+        inputChannels[3]         = latentSample1.x;
+        inputChannels[4]         = latentSample1.y;
+        inputChannels[5]         = latentSample1.z;
+        inputChannels[6]         = latentSample2.x;
+        inputChannels[7]         = latentSample2.y;
+        inputChannels[8]         = latentSample2.z;
+        inputChannels[9]         = latentSample3.x;
+        inputChannels[10]        = latentSample3.y;
+        inputChannels[11]        = latentSample3.z;
+
+        TsncReal targetChannels[TSNC_MODEL_LAYER2_OUT];
+        targetChannels[0] = packedTarget0.x;
+        targetChannels[1] = packedTarget0.y;
+        targetChannels[2] = packedTarget0.z;
+        targetChannels[3] = packedTarget1.x;
+        targetChannels[4] = packedTarget1.y;
+        targetChannels[5] = packedTarget1.z;
+#if TSNC_MODEL_LAYER2_OUT > 6
+        targetChannels[6] = packedTarget2.x;
+        targetChannels[7] = packedTarget2.y;
+        targetChannels[8] = packedTarget2.z;
+#endif
+#if TSNC_MODEL_LAYER2_OUT > 9
+        targetChannels[9]  = packedTarget3.x;
+        targetChannels[10] = packedTarget3.y;
+        targetChannels[11] = packedTarget3.z;
+#endif
+
+        TsncReal outputChannels[TSNC_MODEL_LAYER2_OUT];
+        tsncModelForward(modelLayer0GradientData, modelLayer1GradientData, modelLayer2GradientData, inputChannels, outputChannels);
+
+        [unroll]
+        for (TsncUInt32 outputIndex = 0u; outputIndex < TSNC_MODEL_LAYER2_OUT; ++outputIndex)
+            outputGradient[outputIndex] = tsncLossDerivative(outputChannels[outputIndex] - targetChannels[outputIndex]) * lossScales[outputIndex / 4u][outputIndex % 4u];
+    }
+
+    // All threads in the 16x16 workgroup participate uniformly in groupshared gradient reductions.
+    // Out-of-bounds lanes carry zero outputGradient and contribute 0.0 to every parameter gradient.
     TsncReal inputGradient[TSNC_MODEL_LAYER0_IN];
-    tsncModelBackward(modelLayer0GradientData, modelLayer1GradientData, modelLayer2GradientData, inputChannels, outputGradient, inputGradient);
-    tsncSampleLatentTrilinearBackward(latent3GradientData, latent3MipDimensions, latent3MipOffsets, latentTextureConstants[3], textureCoordinates, mipLevel, TsncFloat3(inputGradient[9], inputGradient[10], inputGradient[11]));
-    tsncSampleLatentTrilinearBackward(latent2GradientData, latent2MipDimensions, latent2MipOffsets, latentTextureConstants[2], textureCoordinates, mipLevel, TsncFloat3(inputGradient[6], inputGradient[7], inputGradient[8]));
-    tsncSampleLatentTrilinearBackward(latent1GradientData, latent1MipDimensions, latent1MipOffsets, latentTextureConstants[1], textureCoordinates, mipLevel, TsncFloat3(inputGradient[3], inputGradient[4], inputGradient[5]));
-    tsncSampleLatentTrilinearBackward(latent0GradientData, latent0MipDimensions, latent0MipOffsets, latentTextureConstants[0], textureCoordinates, mipLevel, TsncFloat3(inputGradient[0], inputGradient[1], inputGradient[2]));
+    tsncModelBackward(modelLayer0GradientData, modelLayer1GradientData, modelLayer2GradientData, inputChannels, outputGradient, inputGradient, groupIndex);
+
+    if (inBounds)
+    {
+        tsncSampleLatentTrilinearBackward(latent3GradientData, latent3MipDimensions, latent3MipOffsets, latentTextureConstants[3], textureCoordinates, mipLevel, TsncFloat3(inputGradient[9], inputGradient[10], inputGradient[11]));
+        tsncSampleLatentTrilinearBackward(latent2GradientData, latent2MipDimensions, latent2MipOffsets, latentTextureConstants[2], textureCoordinates, mipLevel, TsncFloat3(inputGradient[6], inputGradient[7], inputGradient[8]));
+        tsncSampleLatentTrilinearBackward(latent1GradientData, latent1MipDimensions, latent1MipOffsets, latentTextureConstants[1], textureCoordinates, mipLevel, TsncFloat3(inputGradient[3], inputGradient[4], inputGradient[5]));
+        tsncSampleLatentTrilinearBackward(latent0GradientData, latent0MipDimensions, latent0MipOffsets, latentTextureConstants[0], textureCoordinates, mipLevel, TsncFloat3(inputGradient[0], inputGradient[1], inputGradient[2]));
+    }
 }
 
 #elif defined(TSNC_ENTRY_ADAM)

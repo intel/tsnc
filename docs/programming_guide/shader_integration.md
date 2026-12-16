@@ -307,6 +307,31 @@ The replacement types must still match the resource layout and shader path. For 
 8. Use `TSNC_TYPES_ONLY` only when you are providing compatible replacement helper functions or a custom decode path.
 9. Compile with the shader target required by the selected path.
 
+## Vulkan / GLSL (SPIR-V) integration
+
+For Vulkan 1.2+ / SPIR-V renderers (Linux, Android, macOS/MoltenVK, and cross-platform engines), the SDK provides a native GLSL 4.60 decode header at `include/gpu/tsnc_decompress/tsnc_inference_vk.glsl` using the same shape, precision, and activation defines as the HLSL headers.
+
+Two compile-time paths are supported:
+
+- **Cooperative Vector path (`TSNC_VK_COOPVEC_IMPLEMENTATION`):** Requires `TSNC_FP16`, `GL_EXT_buffer_reference`, `GL_EXT_shader_explicit_arithmetic_types_float16`, `GL_NV_cooperative_vector`, and `GL_KHR_memory_scope_semantics`. Expects on-disk column-major FP16 weights converted via `vkConvertCooperativeVectorMatrixNV` into `VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV`.
+- **FMA fallback path (`TSNC_VK_FMA_IMPLEMENTATION`):** Requires `GL_EXT_buffer_reference` (plus `GL_EXT_shader_explicit_arithmetic_types_float16` when `TSNC_FP16` is selected; also supports `TSNC_FP32`). Consumes the exact same `tsncNetworkLayerConvert()` buffer layout as the HLSL FMA path.
+
+```glsl
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#define TSNC_VK_FMA_IMPLEMENTATION
+#define TSNC_FP16
+#define TSNC_ACTIVATION_RELU
+#define TSNC_MODEL_LAYER1_IN 32
+#define TSNC_MODEL_LAYER2_IN 32
+#define TSNC_MODEL_LAYER2_OUT 9
+
+#include "tsnc_inference_vk.glsl"
+```
+
 ## Summary
 
 The **Intel(R) TSNC** HLSL headers are designed to be configured at compile time. The most important choices are the implementation path, shader model, precision, activation function, and network shape.

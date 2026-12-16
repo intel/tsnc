@@ -20,13 +20,12 @@
 
 #include <host/tsnc_shared/tsnc_half.h>
 #include <host/tsnc_shared/tsnc_types.h>
-#include <math.h>    // for powf
 #include <string.h>  // for memcpy
 
 float tsncFloat16ToFloat32(TsncFloat16 bits)
 {
     uint16_t h    = bits;
-    uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
     uint32_t exp  = (h & 0x7C00u) >> 10;
     uint32_t frac = (h & 0x03FFu);
     uint32_t f;
@@ -39,10 +38,15 @@ float tsncFloat16ToFloat32(TsncFloat16 bits)
         }
         else
         {
-            float val = (float)frac / 1024.0f;
-            if (sign)
-                val = -val;
-            return val * powf(2.0f, -14.0f);
+            // Normalize binary16 subnormal: (-1)^sign * frac * 2^-24.
+            uint32_t newExp = 127u - 14u;
+            while ((frac & 0x0400u) == 0u)
+            {
+                frac <<= 1;
+                --newExp;
+            }
+            frac &= 0x03FFu;
+            f = sign | (newExp << 23) | (frac << 13);
         }
     }
     else if (exp == 0x1F)
@@ -52,7 +56,7 @@ float tsncFloat16ToFloat32(TsncFloat16 bits)
     }
     else
     {
-        // normalized.
+        // Normalized.
         uint32_t newExp  = exp + (127 - 15);
         uint32_t newFrac = frac << 13;
         f                = sign | (newExp << 23) | newFrac;
@@ -65,26 +69,68 @@ float tsncFloat16ToFloat32(TsncFloat16 bits)
 
 TsncFloat16 tsncFloat32ToFloat16(float x)
 {
-    // Convert back to f16bits (round to nearest); simplified.
-    float    f32 = (float)x;
-    uint32_t bits;
-    memcpy(&bits, &f32, 4);
+    // IEEE-754 binary32 to binary16 conversion (round to nearest, ties to even).
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
 
-    // naive pack: shift mantissa.
-    uint16_t sign = (bits >> 16) & 0x8000;
-    int32_t  exp  = ((bits >> 23) & 0xFF) - 127 + 15;
-    uint16_t frac = (bits >> 13) & 0x3FF;
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const uint32_t exp  = (bits >> 23) & 0xFFu;
+    const uint32_t frac = bits & 0x007FFFFFu;
 
-    if (exp <= 0)
+    if (exp == 0xFFu)
     {
-        exp  = 0;
-        frac = 0;
-    }
-    else if (exp >= 31)
-    {
-        exp  = 31;
-        frac = 0;
+        if (frac == 0u)
+        {
+            // Infinity.
+            return (TsncFloat16)(sign | 0x7C00u);
+        }
+
+        // Preserve NaN as a quiet binary16 NaN (never collapse to infinity).
+        const uint16_t nanFrac = (uint16_t)((frac >> 13) | 0x0200u);
+        return (TsncFloat16)(sign | 0x7C00u | nanFrac);
     }
 
-    return sign | ((exp & 0x1F) << 10) | frac;
+    if (exp == 0u)
+    {
+        // Signed zero or binary32 subnormal (always underflows to signed zero in binary16).
+        return sign;
+    }
+
+    const int32_t halfExp = (int32_t)exp - 127 + 15;
+
+    if (halfExp >= 31)
+    {
+        // Overflow to signed infinity.
+        return (TsncFloat16)(sign | 0x7C00u);
+    }
+
+    if (halfExp <= 0)
+    {
+        if (halfExp < -10)
+        {
+            // Strictly smaller than 2^-25 (halfway to smallest subnormal 2^-24): underflows to signed zero.
+            return sign;
+        }
+
+        // Subnormal binary16 range (or rounding up into smallest normal 0x0400).
+        const uint32_t mant      = frac | 0x00800000u;
+        const uint32_t shift     = (uint32_t)(14 - halfExp);  // 14..24
+        const uint32_t half      = 1u << (shift - 1u);
+        const uint32_t lowMask   = (1u << shift) - 1u;
+        const uint32_t remainder = mant & lowMask;
+        uint32_t       shifted   = mant >> shift;
+
+        if (remainder > half || (remainder == half && (shifted & 1u) != 0u))
+        {
+            ++shifted;
+        }
+
+        return (TsncFloat16)(sign | (uint16_t)shifted);
+    }
+
+    // Normal binary16 range with round-to-nearest-even.
+    // Adding 0x0FFF + LSB rounds ties to even and carries cleanly into the exponent
+    // (including overflowing max finite 0x7BFF to 0x7C00 when >= 65520.0f).
+    const uint32_t roundedMant = frac + 0x00000FFFu + ((frac >> 13) & 1u);
+    return (TsncFloat16)(sign | (uint16_t)(((uint32_t)halfExp << 10) + (roundedMant >> 13)));
 }

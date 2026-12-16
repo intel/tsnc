@@ -1329,3 +1329,70 @@ TEST_F(TestTsncShared, MipPyramidProgressMatchesDefaultGenerator)
     free(progressData);
     free(expectedData);
 }
+
+TEST(TestTsncHalf, RoundTripAllFiniteValuesAndInfinities)
+{
+    for (uint32_t halfBits = 0u; halfBits < 65536u; ++halfBits)
+    {
+        const TsncFloat16 h   = (TsncFloat16)halfBits;
+        const float       f   = tsncFloat16ToFloat32(h);
+        const TsncFloat16 out = tsncFloat32ToFloat16(f);
+
+        if ((halfBits & 0x7C00u) == 0x7C00u && (halfBits & 0x03FFu) != 0u)
+        {
+            // NaN must stay NaN (exponent all ones, non-zero mantissa) with sign preserved.
+            EXPECT_EQ(out & 0xFC00u, (halfBits & 0x8000u) | 0x7C00u);
+            EXPECT_NE(out & 0x03FFu, 0u);
+        }
+        else
+        {
+            // All finite values (normals, all 2046 subnormals, +-0) and +-Inf round-trip bit-exactly.
+            EXPECT_EQ(out, h) << "Failed round-trip for half bits 0x" << std::hex << halfBits;
+        }
+    }
+}
+
+TEST(TestTsncHalf, RoundToNearestEvenAndEdgeCases)
+{
+    // Normal rounding: 1.000732421875 is 3/4 of the way from 0x3C00 (1.0) to 0x3C01.
+    EXPECT_EQ(tsncFloat32ToFloat16(1.000732421875f), 0x3C01u);
+    EXPECT_EQ(tsncFloat32ToFloat16(-1.000732421875f), 0xBC01u);
+
+    // Exact ties to even:
+    // Midpoint between 0x3C00 (1.0, even) and 0x3C01 (1 + 2^-10, odd) -> ties to 0x3C00.
+    EXPECT_EQ(tsncFloat32ToFloat16(1.0f + 0.00048828125f), 0x3C00u);
+    // Midpoint between 0x3C01 (odd) and 0x3C02 (even) -> ties to 0x3C02.
+    EXPECT_EQ(tsncFloat32ToFloat16(1.0f + 0.00146484375f), 0x3C02u);
+
+    // Subnormal boundary & underflow:
+    // Exact 2^-25 is halfway between 0x0000 (even) and 0x0001 (odd) -> ties to 0x0000.
+    const float halfMinSubnormal = 1.0f / 33554432.0f;  // 2^-25
+    EXPECT_EQ(tsncFloat32ToFloat16(halfMinSubnormal), 0x0000u);
+    EXPECT_EQ(tsncFloat32ToFloat16(-halfMinSubnormal), 0x8000u);
+    // Strictly above 2^-25 -> rounds up to smallest positive subnormal 0x0001 (2^-24).
+    const uint32_t justAboveHalfMinSubnormalBits = 0x33000001u;
+    float          justAboveHalfMinSubnormal     = 0.0f;
+    memcpy(&justAboveHalfMinSubnormal, &justAboveHalfMinSubnormalBits, sizeof(float));
+    EXPECT_EQ(tsncFloat32ToFloat16(justAboveHalfMinSubnormal), 0x0001u);
+    EXPECT_EQ(tsncFloat32ToFloat16(-justAboveHalfMinSubnormal), 0x8001u);
+
+    // Largest subnormal (0x03FF) to smallest normal (0x0400) tie-to-even transition:
+    // Midpoint is 2^-14 - 2^-25; 0x03FF is odd so it rounds up to 0x0400.
+    const float subnormalNormalMidpoint = (1.0f / 16384.0f) - halfMinSubnormal;
+    EXPECT_EQ(tsncFloat32ToFloat16(subnormalNormalMidpoint), 0x0400u);
+    EXPECT_EQ(tsncFloat32ToFloat16(-subnormalNormalMidpoint), 0x8400u);
+
+    // Overflow boundary: max finite binary16 is 65504 (0x7BFF); midpoint to 65536 is 65520.
+    EXPECT_EQ(tsncFloat32ToFloat16(65504.0f), 0x7BFFu);
+    EXPECT_EQ(tsncFloat32ToFloat16(65519.0f), 0x7BFFu);
+    EXPECT_EQ(tsncFloat32ToFloat16(65520.0f), 0x7C00u);
+    EXPECT_EQ(tsncFloat32ToFloat16(-65520.0f), 0xFC00u);
+
+    // NaN preservation (including signaling NaN with only low payload bit set).
+    const uint32_t sNanLowBitBits = 0x7F800001u;
+    float          sNanLowBit     = 0.0f;
+    memcpy(&sNanLowBit, &sNanLowBitBits, sizeof(float));
+    const TsncFloat16 sNanHalf = tsncFloat32ToFloat16(sNanLowBit);
+    EXPECT_EQ(sNanHalf & 0x7C00u, 0x7C00u);
+    EXPECT_NE(sNanHalf & 0x03FFu, 0u);
+}

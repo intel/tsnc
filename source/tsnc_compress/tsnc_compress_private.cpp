@@ -1952,12 +1952,15 @@ static TsncReturnCode createColorTransform(const TsncCompressTextureCollection* 
     return TSNC_OK;
 }
 
+// Must match tsncQuantizeUnsigned in tsnc_training.hlsl, which the network is trained with:
+// min(floor(value * 2^bits), 2^bits - 1). Rounding to (2^bits - 1) steps instead stores different endpoints and selectors
+// than the ones the network saw during training.
 static uint32_t quantizeUnsignedUint(float value, uint32_t bits)
 {
-    const uint32_t maxValue = (1u << bits) - 1u;
+    const uint32_t scale = 1u << bits;
 
     value = TSNC_CLAMP(value, 0.0f, 1.0f);
-    return (uint32_t)lrintf(value * (float)maxValue);
+    return TSNC_MIN((uint32_t)floorf(value * (float)scale), scale - 1u);
 }
 
 static uint16_t rgbToUInt16(const float* rgb)
@@ -1994,9 +1997,10 @@ static TsncBc1Block convertBc1(const BufferGradient** indices, const BufferGradi
 
     for (uint32_t currentPixelIndex = 0; currentPixelIndex < TSNC_BC1_BLOCK_PIXELS; ++currentPixelIndex)
     {
+        // Quantise the selector as training does, then mirror it if the endpoints were swapped.
         const float           currentRawIndexValue = sigmoid(indices[currentPixelIndex]->x);
-        const float           currentIndexValue    = invert ? (1.0f - currentRawIndexValue) : currentRawIndexValue;
-        const uint32_t        quantizedIndex       = quantizeUnsignedUint(currentIndexValue, 2);
+        const uint32_t        trainedIndex         = quantizeUnsignedUint(currentRawIndexValue, 2);
+        const uint32_t        quantizedIndex       = invert ? (3u - trainedIndex) : trainedIndex;
         static const uint32_t lookupTable[4]       = {0, 2, 3, 1};
         block.indices |= (lookupTable[quantizedIndex] & 3u) << (currentPixelIndex * 2u);
     }

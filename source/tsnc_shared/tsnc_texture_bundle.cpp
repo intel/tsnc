@@ -29,7 +29,7 @@
 #include <host/tsnc_shared/tsnc_texture_bundle.h>
 #include <string.h>
 
-static bool isValidValueFormat(TsncValueFormat valueFormat)
+static bool isValidValueFormat(uint32_t valueFormat)
 {
     switch (valueFormat)
     {
@@ -41,7 +41,7 @@ static bool isValidValueFormat(TsncValueFormat valueFormat)
     }
 }
 
-static bool isValidTextureFormat(TsncTextureFormat textureFormat)
+static bool isValidTextureFormat(uint32_t textureFormat)
 {
     switch (textureFormat)
     {
@@ -54,7 +54,7 @@ static bool isValidTextureFormat(TsncTextureFormat textureFormat)
     }
 }
 
-static bool isValidActivation(TsncActiviationFunction activationFunction)
+static bool isValidActivation(uint32_t activationFunction)
 {
     switch (activationFunction)
     {
@@ -109,7 +109,8 @@ static TsncReturnCode readLatentSurface(TsncMemoryBuffer* memoryBuffer, TsncLate
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = tsncMemoryBufferReadUInt32(memoryBuffer, &latentSurface->shiftY);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
-    returnCode = tsncMemoryBufferReadUInt8(memoryBuffer, (uint8_t*)&latentSurface->textureFormat);
+    uint8_t rawTextureFormat = 0;
+    returnCode               = tsncMemoryBufferReadUInt8(memoryBuffer, &rawTextureFormat);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
 
     // This is not used.
@@ -123,13 +124,16 @@ static TsncReturnCode readLatentSurface(TsncMemoryBuffer* memoryBuffer, TsncLate
     TSNC_RETURN_ON_ERROR(latentSurface->mipCount > 0 && latentSurface->mipCount <= TSNC_TEXTURE_MAX_MIP_LEVELS, TSNC_ERROR_INVALID_FORMAT);
     const uint32_t maximumMipCount = tsncTextureGetMaximumMipLevelsForResolution(latentSurface->width, latentSurface->height);
     TSNC_RETURN_ON_ERROR(latentSurface->mipCount <= maximumMipCount, TSNC_ERROR_INVALID_FORMAT);
-    TSNC_RETURN_ON_ERROR(isValidTextureFormat(latentSurface->textureFormat), TSNC_ERROR_INVALID_FORMAT);
+    TSNC_RETURN_ON_ERROR(isValidTextureFormat(rawTextureFormat) && rawTextureFormat == TSNC_TEXTURE_FORMAT_BC1, TSNC_ERROR_INVALID_FORMAT);
+    latentSurface->textureFormat = (TsncTextureFormat)rawTextureFormat;
 
-    // Calculate the mip offsets, and read all the data in for each mip.
+    // Calculate the mip offsets, and validate that the pixel payload fits inside the buffer.
     latentSurface->pixelDataSize = calculateMipOffsets(latentSurface);
     size_t bufferOffset          = 0;
     returnCode                   = tsncMemoryBufferGetOffset(memoryBuffer, &bufferOffset);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(bufferOffset <= memoryBuffer->memoryBufferSize && latentSurface->pixelDataSize <= memoryBuffer->memoryBufferSize - bufferOffset,
+                         TSNC_ERROR_OUT_OF_BOUNDS);
 
     void* bufferBase = NULL;
     returnCode       = tsncMemoryBufferGetBaseAddress(memoryBuffer, &bufferBase);
@@ -156,6 +160,10 @@ static TsncReturnCode readNetworkLayer(TsncMemoryBuffer* memoryBuffer, TsncValue
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = tsncMemoryBufferReadUInt32(memoryBuffer, &networkLayer->inputCount);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(networkLayer->outputCount > 0 && networkLayer->inputCount > 0, TSNC_ERROR_INVALID_FORMAT);
+
+    const uint64_t minWeightCount = (uint64_t)networkLayer->outputCount * (uint64_t)networkLayer->inputCount;
+    TSNC_RETURN_ON_ERROR(minWeightCount <= UINT32_MAX, TSNC_ERROR_INVALID_FORMAT);
 
     if (majorVersion > 1)
     {
@@ -164,29 +172,38 @@ static TsncReturnCode readNetworkLayer(TsncMemoryBuffer* memoryBuffer, TsncValue
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         returnCode = tsncMemoryBufferReadUInt32(memoryBuffer, &networkLayer->biasCount);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        TSNC_RETURN_ON_ERROR((uint64_t)networkLayer->weightCount >= minWeightCount, TSNC_ERROR_INVALID_FORMAT);
+        TSNC_RETURN_ON_ERROR(networkLayer->biasCount >= networkLayer->outputCount, TSNC_ERROR_INVALID_FORMAT);
     }
     else
     {
         // Version 1 computes the weight & bias counts from the input & output count values.
-        networkLayer->weightCount = networkLayer->outputCount * networkLayer->inputCount;
+        networkLayer->weightCount = (uint32_t)minWeightCount;
         networkLayer->biasCount   = networkLayer->outputCount;
     }
 
     networkLayer->format             = valueFormat;
-    const uint32_t weightSizeInBytes = tsncGetLayerBufferSize(networkLayer->weightCount, valueFormat);
-    const uint32_t biasSizeInBytes   = tsncGetLayerBufferSize(networkLayer->biasCount, valueFormat);
+    const uint64_t valueSizeInBytes  = tsncGetValueSizeInBytes(valueFormat);
+    const uint64_t weightSizeInBytes = (uint64_t)networkLayer->weightCount * valueSizeInBytes;
+    const uint64_t biasSizeInBytes   = (uint64_t)networkLayer->biasCount * valueSizeInBytes;
+    TSNC_RETURN_ON_ERROR(weightSizeInBytes <= UINT32_MAX && biasSizeInBytes <= UINT32_MAX, TSNC_ERROR_INVALID_FORMAT);
 
-    // Work out addresses for the weight & bias data for the layer.
+    // Work out addresses for the weight & bias data for the layer, validating bounds before advancing.
     size_t weightOffset = 0;
     returnCode          = tsncMemoryBufferGetOffset(memoryBuffer, &weightOffset);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(weightOffset <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+
+    const size_t remainingBytes = memoryBuffer->memoryBufferSize - weightOffset;
+    TSNC_RETURN_ON_ERROR(weightSizeInBytes <= remainingBytes && biasSizeInBytes <= remainingBytes - (size_t)weightSizeInBytes, TSNC_ERROR_OUT_OF_BOUNDS);
+
     const uintptr_t weightBufferBase = baseOffset + weightOffset;
     networkLayer->weightBuffer       = (void*)weightBufferBase;
-    const uintptr_t biasBufferBase   = baseOffset + weightOffset + weightSizeInBytes;
+    const uintptr_t biasBufferBase   = baseOffset + weightOffset + (size_t)weightSizeInBytes;
     networkLayer->biasBuffer         = (void*)biasBufferBase;
 
     // Set the memory buffer offset after the bias buffer.
-    returnCode = tsncMemoryBufferSetOffset(memoryBuffer, weightOffset + weightSizeInBytes + biasSizeInBytes);
+    returnCode = tsncMemoryBufferSetOffset(memoryBuffer, weightOffset + (size_t)weightSizeInBytes + (size_t)biasSizeInBytes);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
 
     return TSNC_OK;
@@ -203,16 +220,28 @@ static TsncReturnCode readNetwork(TsncMemoryBuffer* memoryBuffer, TsncTextureBun
     returnCode = tsncMemoryBufferReadUInt32(memoryBuffer, &textureBundle->layerCount);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     TSNC_RETURN_ON_ERROR(textureBundle->layerCount > 0 && textureBundle->layerCount <= TSNC_TEXTURE_BUNDLE_MAX_LAYERS, TSNC_ERROR_INVALID_FORMAT);
-    returnCode = tsncMemoryBufferReadUInt8(memoryBuffer, (uint8_t*)&textureBundle->format);
+
+    uint8_t rawValueFormat = 0;
+    returnCode             = tsncMemoryBufferReadUInt8(memoryBuffer, &rawValueFormat);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
-    returnCode = tsncMemoryBufferReadUInt8(memoryBuffer, (uint8_t*)&textureBundle->activationFunction);
+    TSNC_RETURN_ON_ERROR(isValidValueFormat(rawValueFormat), TSNC_ERROR_INVALID_FORMAT);
+    textureBundle->format = (TsncValueFormat)rawValueFormat;
+
+    uint8_t rawActivationFunction = 0;
+    returnCode                    = tsncMemoryBufferReadUInt8(memoryBuffer, &rawActivationFunction);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
-    TSNC_RETURN_ON_ERROR(isValidActivation(textureBundle->activationFunction), TSNC_ERROR_INVALID_FORMAT);
+    TSNC_RETURN_ON_ERROR(isValidActivation(rawActivationFunction), TSNC_ERROR_INVALID_FORMAT);
+    textureBundle->activationFunction = (TsncActiviationFunction)rawActivationFunction;
 
     for (uint32_t currentLayerIndex = 0; currentLayerIndex < textureBundle->layerCount; ++currentLayerIndex)
     {
         returnCode = readNetworkLayer(memoryBuffer, textureBundle->format, &textureBundle->layers[currentLayerIndex], majorVersion);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+
+        if (currentLayerIndex > 0)
+        {
+            TSNC_RETURN_ON_ERROR(textureBundle->layers[currentLayerIndex].inputCount == textureBundle->layers[currentLayerIndex - 1].outputCount, TSNC_ERROR_INVALID_FORMAT);
+        }
 
         textureBundle->layers[currentLayerIndex].index = currentLayerIndex;
     }
@@ -270,9 +299,12 @@ TSNC_INTERFACE tsncTextureBundleCreateFromBuffer(const void* buffer, size_t buff
     {
         returnCode = tsncMemoryBufferReadUInt64(&memoryBuffer, &latentOffsets[currentLatentSurfaceIndex]);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        TSNC_RETURN_ON_ERROR(latentOffsets[currentLatentSurfaceIndex] < bufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
     }
 
-    // Read the network.
+    // Seek to the declared network offset and read the network.
+    returnCode = tsncMemoryBufferSetOffset(&memoryBuffer, (size_t)networkOffset);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = readNetwork(&memoryBuffer, textureBundlePrivate, majorVersion);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
 
@@ -282,7 +314,7 @@ TSNC_INTERFACE tsncTextureBundleCreateFromBuffer(const void* buffer, size_t buff
         TsncLatentSurface_Private* currentLatentSurface = &textureBundlePrivate->latents[currentLatentSurfaceIndex];
 
         // Hop the memory buffer to the offset and read the surface.
-        returnCode = tsncMemoryBufferSetOffset(&memoryBuffer, latentOffsets[currentLatentSurfaceIndex]);
+        returnCode = tsncMemoryBufferSetOffset(&memoryBuffer, (size_t)latentOffsets[currentLatentSurfaceIndex]);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         returnCode = readLatentSurface(&memoryBuffer, currentLatentSurface, majorVersion);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
@@ -934,18 +966,20 @@ static TsncReturnCode writeNetworkLayer(TsncMemoryBuffer* memoryBuffer, TsncValu
         {
         case TSNC_VALUE_FORMAT_FLOAT16:
         {
-            const TsncFloat16* currentWeightAddress = (const TsncFloat16*)((uintptr_t)networkLayer->weightBuffer + (currentWeightIndex * sizeof(TsncFloat16)));
-            const TsncFloat16  currentWeightValue   = *currentWeightAddress;
-            returnCode                              = tsncMemoryBufferWriteFloat16(memoryBuffer, currentWeightValue);
+            const uint8_t* currentWeightAddress = (const uint8_t*)networkLayer->weightBuffer + ((size_t)currentWeightIndex * sizeof(TsncFloat16));
+            TsncFloat16    currentWeightValue   = 0;
+            memcpy(&currentWeightValue, currentWeightAddress, sizeof(TsncFloat16));
+            returnCode = tsncMemoryBufferWriteFloat16(memoryBuffer, currentWeightValue);
             TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         }
         break;
 
         case TSNC_VALUE_FORMAT_FLOAT32:
         {
-            const float* currentWeightAddress = (const float*)((uintptr_t)networkLayer->weightBuffer + (currentWeightIndex * sizeof(float)));
-            const float  currentWeightValue   = *currentWeightAddress;
-            returnCode                        = tsncMemoryBufferWriteFloat32(memoryBuffer, currentWeightValue);
+            const uint8_t* currentWeightAddress = (const uint8_t*)networkLayer->weightBuffer + ((size_t)currentWeightIndex * sizeof(float));
+            float          currentWeightValue   = 0.0f;
+            memcpy(&currentWeightValue, currentWeightAddress, sizeof(float));
+            returnCode = tsncMemoryBufferWriteFloat32(memoryBuffer, currentWeightValue);
             TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         }
         break;
@@ -963,18 +997,20 @@ static TsncReturnCode writeNetworkLayer(TsncMemoryBuffer* memoryBuffer, TsncValu
         {
         case TSNC_VALUE_FORMAT_FLOAT16:
         {
-            const TsncFloat16* currentBiasAddress = (const TsncFloat16*)((uintptr_t)networkLayer->biasBuffer + (currentBiasIndex * sizeof(TsncFloat16)));
-            const TsncFloat16  currentBiasValue   = *currentBiasAddress;
-            returnCode                            = tsncMemoryBufferWriteFloat16(memoryBuffer, currentBiasValue);
+            const uint8_t* currentBiasAddress = (const uint8_t*)networkLayer->biasBuffer + ((size_t)currentBiasIndex * sizeof(TsncFloat16));
+            TsncFloat16    currentBiasValue   = 0;
+            memcpy(&currentBiasValue, currentBiasAddress, sizeof(TsncFloat16));
+            returnCode = tsncMemoryBufferWriteFloat16(memoryBuffer, currentBiasValue);
             TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         }
         break;
 
         case TSNC_VALUE_FORMAT_FLOAT32:
         {
-            const float* currentBiasAddress = (const float*)((uintptr_t)networkLayer->biasBuffer + (currentBiasIndex * sizeof(float)));
-            const float  currentBiasValue   = *currentBiasAddress;
-            returnCode                      = tsncMemoryBufferWriteFloat32(memoryBuffer, currentBiasValue);
+            const uint8_t* currentBiasAddress = (const uint8_t*)networkLayer->biasBuffer + ((size_t)currentBiasIndex * sizeof(float));
+            float          currentBiasValue   = 0.0f;
+            memcpy(&currentBiasValue, currentBiasAddress, sizeof(float));
+            returnCode = tsncMemoryBufferWriteFloat32(memoryBuffer, currentBiasValue);
             TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         }
         break;
@@ -1123,8 +1159,9 @@ TSNC_INTERFACE tsncTextureBundleSerializeToBuffer(const TsncTextureBundle* textu
     TsncReturnCode returnCode = TSNC_OK;
 
     // Workout what we need to serialize the buffer.
-    uint64_t requiredBufferSize = 0;
-    returnCode                  = tsncTextureBundleGetBufferSize(textureBundle, &requiredBufferSize);
+    size_t requiredBufferSize = 0;
+    returnCode                = tsncTextureBundleGetBufferSize(textureBundle, &requiredBufferSize);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     TSNC_RETURN_ON_ERROR(outBufferSize >= requiredBufferSize, TSNC_ERROR_NOT_ENOUGH_MEMORY);
 
     const TsncTextureBundle_Private* textureBundlePrivate = (const TsncTextureBundle_Private*)textureBundle;

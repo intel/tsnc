@@ -24,6 +24,7 @@
 #include <host/tsnc.h>
 #include <host/tsnc_shared/tsnc_error.h>
 #include <host/tsnc_decompress/tsnc_decompress.h>
+#include <vector>
 // clang-format on
 
 TsncTextureBundle        TestTsncDecompress::m_textureBundle{};
@@ -222,4 +223,124 @@ TEST_F(TestTsncDecompress, DecompressMipLevel)
 
     TsncColorRgba8 invalidOutput = {};
     EXPECT_EQ(tsncDecompressMipLevel(&m_decompressionContext, outputImageCount, 0, &invalidOutput, sizeof(invalidOutput)), TSNC_ERROR_OUT_OF_BOUNDS);
+}
+TEST(TestTsncDecompressSafety, CreateContextRejectsOversizedAndUnchainedLayers)
+{
+    auto tryCreateContext = [](const uint32_t layerIn[TSNC_TEXTURE_BUNDLE_MAX_LAYERS],
+                               const uint32_t layerOut[TSNC_TEXTURE_BUNDLE_MAX_LAYERS],
+                               TsncValueFormat layerFmt = TSNC_VALUE_FORMAT_FLOAT32) -> TsncReturnCode
+    {
+        TsncTextureBundle bundle = {};
+        if (tsncTextureBundleSetActivationFunction(&bundle, TSNC_ACTIVATION_FUNCTION_RELU) != TSNC_OK)
+            return TSNC_ERROR_UNEXPECTED_STATE;
+        if (tsncTextureBundleSetNetworkFormat(&bundle, layerFmt) != TSNC_OK)
+            return TSNC_ERROR_UNEXPECTED_STATE;
+        if (tsncTextureBundleSetNetworkLayerCount(&bundle, TSNC_TEXTURE_BUNDLE_MAX_LAYERS) != TSNC_OK)
+            return TSNC_ERROR_UNEXPECTED_STATE;
+
+        std::vector<float> weights[TSNC_TEXTURE_BUNDLE_MAX_LAYERS];
+        std::vector<float> biases[TSNC_TEXTURE_BUNDLE_MAX_LAYERS];
+        for (uint32_t i = 0; i < TSNC_TEXTURE_BUNDLE_MAX_LAYERS; ++i)
+        {
+            const uint32_t wc = layerIn[i] * layerOut[i];
+            const uint32_t bc = layerOut[i];
+            weights[i].assign(wc > 0 ? wc : 1u, 0.0f);
+            biases[i].assign(bc > 0 ? bc : 1u, 0.0f);
+
+            TsncNetworkLayer* layer = nullptr;
+            if (tsncTextureBundleGetNetworkLayerAtIndex(&bundle, i, &layer) != TSNC_OK)
+                return TSNC_ERROR_UNEXPECTED_STATE;
+            tsncNetworkLayerSetInputCount(layer, layerIn[i]);
+            tsncNetworkLayerSetOutputCount(layer, layerOut[i]);
+            tsncNetworkLayerSetFormat(layer, layerFmt);
+            tsncNetworkLayerSetWeights(layer, weights[i].data(), (uint32_t)weights[i].size());
+            tsncNetworkLayerSetBiases(layer, biases[i].data(), (uint32_t)biases[i].size());
+        }
+
+        TsncDecompressionContext context = {};
+        return tsncDecompressCreateContext(&bundle, &context);
+    };
+
+    // Valid maximum-width boundary shape (12 -> 64 -> 64 -> 12) succeeds.
+    const uint32_t maxValidIn[3]  = {12u, 64u, 64u};
+    const uint32_t maxValidOut[3] = {64u, 64u, 12u};
+    EXPECT_EQ(tryCreateContext(maxValidIn, maxValidOut), TSNC_OK);
+
+    // Layer 0 input > 12 (overflows channels[]) is rejected even with valid backing weights.
+    const uint32_t wideIn13[3]   = {13u, 16u, 16u};
+    const uint32_t wideIn200[3]  = {200u, 16u, 16u};
+    const uint32_t validOut16[3] = {16u, 16u, 6u};
+    EXPECT_EQ(tryCreateContext(wideIn13, validOut16), TSNC_ERROR_INVALID_FORMAT);
+    EXPECT_EQ(tryCreateContext(wideIn200, validOut16), TSNC_ERROR_INVALID_FORMAT);
+
+    // Hidden layer > 64 (overflows ping[64] / pong[64]) is rejected.
+    const uint32_t wideHidIn[3]  = {12u, 65u, 65u};
+    const uint32_t wideHidOut[3] = {65u, 65u, 6u};
+    EXPECT_EQ(tryCreateContext(wideHidIn, wideHidOut), TSNC_ERROR_INVALID_FORMAT);
+
+    // Final output > 12 (overflows output[]) is rejected.
+    const uint32_t validIn16[3]  = {12u, 16u, 16u};
+    const uint32_t wideOut15[3]  = {16u, 16u, 15u};
+    EXPECT_EQ(tryCreateContext(validIn16, wideOut15), TSNC_ERROR_INVALID_FORMAT);
+
+    // Mismatched chained layer shapes are rejected.
+    const uint32_t badChain01In[3] = {12u, 32u, 16u};
+    const uint32_t badChain12In[3] = {12u, 16u, 32u};
+    EXPECT_EQ(tryCreateContext(badChain01In, validOut16), TSNC_ERROR_INVALID_FORMAT);
+    EXPECT_EQ(tryCreateContext(badChain12In, validOut16), TSNC_ERROR_INVALID_FORMAT);
+
+    // Zero layer dimensions are rejected.
+    const uint32_t zeroIn[3] = {0u, 16u, 16u};
+    EXPECT_EQ(tryCreateContext(zeroIn, validOut16), TSNC_ERROR_INVALID_FORMAT);
+}
+
+TEST(TestTsncDecompressSafety, DecompressMipLevelRejectsMissingLatentsAndSmallBuffer)
+{
+    TsncTextureBundle bundle = {};
+    ASSERT_EQ(tsncTextureBundleSetActivationFunction(&bundle, TSNC_ACTIVATION_FUNCTION_RELU), TSNC_OK);
+    ASSERT_EQ(tsncTextureBundleSetNetworkFormat(&bundle, TSNC_VALUE_FORMAT_FLOAT32), TSNC_OK);
+    ASSERT_EQ(tsncTextureBundleSetNetworkLayerCount(&bundle, TSNC_TEXTURE_BUNDLE_MAX_LAYERS), TSNC_OK);
+
+    const uint32_t layerIn[3]  = {12u, 16u, 16u};
+    const uint32_t layerOut[3] = {16u, 16u, 6u};
+    float          weights0[12 * 16] = {};
+    float          weights1[16 * 16] = {};
+    float          weights2[16 * 6]  = {};
+    float          biases0[16]       = {};
+    float          biases1[16]       = {};
+    float          biases2[6]        = {};
+    float*         weights[3]        = {weights0, weights1, weights2};
+    float*         biases[3]         = {biases0, biases1, biases2};
+
+    for (uint32_t i = 0; i < TSNC_TEXTURE_BUNDLE_MAX_LAYERS; ++i)
+    {
+        TsncNetworkLayer* layer = nullptr;
+        ASSERT_EQ(tsncTextureBundleGetNetworkLayerAtIndex(&bundle, i, &layer), TSNC_OK);
+        ASSERT_EQ(tsncNetworkLayerSetInputCount(layer, layerIn[i]), TSNC_OK);
+        ASSERT_EQ(tsncNetworkLayerSetOutputCount(layer, layerOut[i]), TSNC_OK);
+        ASSERT_EQ(tsncNetworkLayerSetFormat(layer, TSNC_VALUE_FORMAT_FLOAT32), TSNC_OK);
+        ASSERT_EQ(tsncNetworkLayerSetWeights(layer, weights[i], layerIn[i] * layerOut[i]), TSNC_OK);
+        ASSERT_EQ(tsncNetworkLayerSetBiases(layer, biases[i], layerOut[i]), TSNC_OK);
+    }
+
+    TsncDecompressionContext context = {};
+    ASSERT_EQ(tsncDecompressCreateContext(&bundle, &context), TSNC_OK);
+
+    // 0-latent bundle fails cleanly instead of dereferencing latent surface 0.
+    uint32_t outputPixels[16] = {};
+    EXPECT_EQ(tsncDecompressMipLevel(&context, 0, 0, outputPixels, sizeof(outputPixels)), TSNC_ERROR_INVALID_FORMAT);
+
+    // With a 4x4 latent surface, an undersized output buffer is rejected cleanly.
+    ASSERT_EQ(tsncTextureBundleSetLatentCount(&bundle, 1u), TSNC_OK);
+    TsncLatentSurface* latent = nullptr;
+    ASSERT_EQ(tsncTextureBundleGetLatentSurfaceAtIndex(&bundle, 0u, &latent), TSNC_OK);
+    uint8_t  bc1Data[TSNC_BC1_BLOCK_BYTES] = {};
+    uint32_t mipOffset                     = 0u;
+    ASSERT_EQ(tsncLatentSurfaceSetWidth(latent, 4u), TSNC_OK);
+    ASSERT_EQ(tsncLatentSurfaceSetHeight(latent, 4u), TSNC_OK);
+    ASSERT_EQ(tsncLatentSurfaceSetFormat(latent, TSNC_TEXTURE_FORMAT_BC1), TSNC_OK);
+    ASSERT_EQ(tsncLatentSurfaceSetMipOffsets(latent, 1u, &mipOffset), TSNC_OK);
+    ASSERT_EQ(tsncLatentSurfaceSetData(latent, bc1Data, sizeof(bc1Data)), TSNC_OK);
+
+    EXPECT_EQ(tsncDecompressMipLevel(&context, 0, 0, outputPixels, sizeof(uint32_t)), TSNC_ERROR_NOT_ENOUGH_MEMORY);
 }

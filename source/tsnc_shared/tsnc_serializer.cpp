@@ -68,21 +68,25 @@ TSNC_INTERFACE tsncMemoryBufferGetOffset(TsncMemoryBuffer* memoryBuffer, size_t*
 TSNC_INTERFACE tsncMemoryBufferSetOffset(TsncMemoryBuffer* memoryBuffer, size_t offset)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(offset < memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(offset <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
 
     memoryBuffer->offset = offset;
     return TSNC_OK;
+}
+
+static bool hasRemainingBytes(const TsncMemoryBuffer* memoryBuffer, size_t byteCount)
+{
+    return memoryBuffer->offset <= memoryBuffer->memoryBufferSize && byteCount <= memoryBuffer->memoryBufferSize - memoryBuffer->offset;
 }
 
 TSNC_INTERFACE tsncMemoryBufferReadUInt8(TsncMemoryBuffer* memoryBuffer, uint8_t* outValue)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
     TSNC_RETURN_ON_ERROR(outValue, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint8_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint8_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t readAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    const uint8_t*  readValue   = (const uint8_t*)readAddress;
-    *outValue                   = *readValue;
+    const uint8_t* readAddress = (const uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    *outValue                  = *readAddress;
     memoryBuffer->offset += sizeof(uint8_t);
 
     return TSNC_OK;
@@ -92,11 +96,10 @@ TSNC_INTERFACE tsncMemoryBufferReadUInt32(TsncMemoryBuffer* memoryBuffer, uint32
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
     TSNC_RETURN_ON_ERROR(outValue, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint32_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint32_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t readAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    const uint32_t* readValue   = (const uint32_t*)readAddress;
-    *outValue                   = *readValue;
+    const uint8_t* readAddress = (const uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(outValue, readAddress, sizeof(uint32_t));
     memoryBuffer->offset += sizeof(uint32_t);
 
     return TSNC_OK;
@@ -106,11 +109,10 @@ TSNC_INTERFACE tsncMemoryBufferReadFloat16(TsncMemoryBuffer* memoryBuffer, TsncF
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
     TSNC_RETURN_ON_ERROR(outValue, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(TsncFloat16) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(TsncFloat16)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t    readAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    const TsncFloat16* readValue   = (const TsncFloat16*)readAddress;
-    *outValue                      = *readValue;
+    const uint8_t* readAddress = (const uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(outValue, readAddress, sizeof(TsncFloat16));
     memoryBuffer->offset += sizeof(TsncFloat16);
 
     return TSNC_OK;
@@ -120,11 +122,10 @@ TSNC_INTERFACE tsncMemoryBufferReadFloat32(TsncMemoryBuffer* memoryBuffer, float
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
     TSNC_RETURN_ON_ERROR(outValue, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(float) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(float)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t readAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    const float*    readValue   = (const float*)readAddress;
-    *outValue                   = *readValue;
+    const uint8_t* readAddress = (const uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(outValue, readAddress, sizeof(float));
     memoryBuffer->offset += sizeof(float);
 
     return TSNC_OK;
@@ -134,11 +135,10 @@ TSNC_INTERFACE tsncMemoryBufferReadUInt64(TsncMemoryBuffer* memoryBuffer, uint64
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
     TSNC_RETURN_ON_ERROR(outValue, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint64_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint64_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t readAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    const uint64_t* readValue   = (const uint64_t*)readAddress;
-    *outValue                   = *readValue;
+    const uint8_t* readAddress = (const uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(outValue, readAddress, sizeof(uint64_t));
     memoryBuffer->offset += sizeof(uint64_t);
 
     return TSNC_OK;
@@ -147,11 +147,10 @@ TSNC_INTERFACE tsncMemoryBufferReadUInt64(TsncMemoryBuffer* memoryBuffer, uint64
 TSNC_INTERFACE tsncMemoryBufferWriteUInt8(TsncMemoryBuffer* memoryBuffer, uint8_t value)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint8_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint8_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    uint8_t*        writeValue   = (uint8_t*)writeAddress;
-    *writeValue                  = value;
+    uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    *writeAddress         = value;
     memoryBuffer->offset += sizeof(uint8_t);
 
     return TSNC_OK;
@@ -160,11 +159,10 @@ TSNC_INTERFACE tsncMemoryBufferWriteUInt8(TsncMemoryBuffer* memoryBuffer, uint8_
 TSNC_INTERFACE tsncMemoryBufferWriteUInt32(TsncMemoryBuffer* memoryBuffer, uint32_t value)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint32_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint32_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    uint32_t*       writeValue   = (uint32_t*)writeAddress;
-    *writeValue                  = value;
+    uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(writeAddress, &value, sizeof(uint32_t));
     memoryBuffer->offset += sizeof(uint32_t);
 
     return TSNC_OK;
@@ -173,11 +171,10 @@ TSNC_INTERFACE tsncMemoryBufferWriteUInt32(TsncMemoryBuffer* memoryBuffer, uint3
 TSNC_INTERFACE tsncMemoryBufferWriteUInt64(TsncMemoryBuffer* memoryBuffer, uint64_t value)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(uint64_t) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(uint64_t)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    uint64_t*       writeValue   = (uint64_t*)writeAddress;
-    *writeValue                  = value;
+    uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(writeAddress, &value, sizeof(uint64_t));
     memoryBuffer->offset += sizeof(uint64_t);
 
     return TSNC_OK;
@@ -186,11 +183,10 @@ TSNC_INTERFACE tsncMemoryBufferWriteUInt64(TsncMemoryBuffer* memoryBuffer, uint6
 TSNC_INTERFACE tsncMemoryBufferWriteFloat16(TsncMemoryBuffer* memoryBuffer, TsncFloat16 value)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(TsncFloat16) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(TsncFloat16)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    TsncFloat16*    writeValue   = (TsncFloat16*)writeAddress;
-    *writeValue                  = value;
+    uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(writeAddress, &value, sizeof(TsncFloat16));
     memoryBuffer->offset += sizeof(TsncFloat16);
 
     return TSNC_OK;
@@ -199,11 +195,10 @@ TSNC_INTERFACE tsncMemoryBufferWriteFloat16(TsncMemoryBuffer* memoryBuffer, Tsnc
 TSNC_INTERFACE tsncMemoryBufferWriteFloat32(TsncMemoryBuffer* memoryBuffer, float value)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + sizeof(float) <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, sizeof(float)), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    float*          writeValue   = (float*)writeAddress;
-    *writeValue                  = value;
+    uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+    memcpy(writeAddress, &value, sizeof(float));
     memoryBuffer->offset += sizeof(float);
 
     return TSNC_OK;
@@ -212,11 +207,15 @@ TSNC_INTERFACE tsncMemoryBufferWriteFloat32(TsncMemoryBuffer* memoryBuffer, floa
 TSNC_INTERFACE tsncMemoryBufferWriteBytes(TsncMemoryBuffer* memoryBuffer, const void* buffer, size_t bufferSize)
 {
     TSNC_RETURN_ON_ERROR(memoryBuffer, TSNC_ERROR_NULL_POINTER);
-    TSNC_RETURN_ON_ERROR(memoryBuffer->offset + bufferSize <= memoryBuffer->memoryBufferSize, TSNC_ERROR_OUT_OF_BOUNDS);
+    TSNC_RETURN_ON_ERROR(buffer || bufferSize == 0, TSNC_ERROR_NULL_POINTER);
+    TSNC_RETURN_ON_ERROR(hasRemainingBytes(memoryBuffer, bufferSize), TSNC_ERROR_OUT_OF_BOUNDS);
 
-    const uintptr_t writeAddress = (uintptr_t)memoryBuffer->memoryBuffer + (uintptr_t)memoryBuffer->offset;
-    memcpy((void*)writeAddress, buffer, bufferSize);
-    memoryBuffer->offset += bufferSize;
+    if (bufferSize > 0)
+    {
+        uint8_t* writeAddress = (uint8_t*)memoryBuffer->memoryBuffer + memoryBuffer->offset;
+        memcpy(writeAddress, buffer, bufferSize);
+        memoryBuffer->offset += bufferSize;
+    }
 
     return TSNC_OK;
 }

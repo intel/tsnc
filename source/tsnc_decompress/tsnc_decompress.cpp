@@ -22,9 +22,13 @@
 #include <host/tsnc_shared/tsnc_assert.h>
 #include <host/tsnc_shared/tsnc_error.h>
 #include <host/tsnc_shared/tsnc_half.h>
+#include <string.h>
 
 #define DECOMPRESS_OUTPUT_TEXTURE_COUNT_MIN (2)
 #define DECOMPRESS_OUTPUT_TEXTURE_COUNT_MAX (4)
+#define DECOMPRESS_MAX_INPUT_CHANNELS       (TSNC_TEXTURE_BUNDLE_MAX_LATENTS * TSNC_MAX_CHANNELS_PER_TEXTURE)
+#define DECOMPRESS_MAX_HIDDEN_CHANNELS      (64)
+#define DECOMPRESS_MAX_OUTPUT_CHANNELS      (DECOMPRESS_OUTPUT_TEXTURE_COUNT_MAX * TSNC_MAX_CHANNELS_PER_TEXTURE)
 
 extern "C"
 {
@@ -70,6 +74,7 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
 
     TSNC_STATIC_ASSERT(sizeof(TsncDecompressionContext_Private) <= sizeof(TsncDecompressionContext));
     TsncDecompressionContext_Private* contextPrivate = (TsncDecompressionContext_Private*)outContext;
+    TsncDecompressionContext_Private  tempContext    = {};
 
     TsncReturnCode returnCode = TSNC_OK;
 
@@ -77,8 +82,11 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
     TsncActiviationFunction activationFunction = TSNC_ACTIVATION_FUNCTION_RELU;
     returnCode                                 = tsncTextureBundleGetActivationFunction(textureBundle, &activationFunction);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(activationFunction == TSNC_ACTIVATION_FUNCTION_RELU || activationFunction == TSNC_ACTIVATION_FUNCTION_SILU ||
+                             activationFunction == TSNC_ACTIVATION_FUNCTION_GELU,
+                         TSNC_ERROR_INVALID_FORMAT);
 
-    contextPrivate->activation = activationFunction;
+    tempContext.activation = activationFunction;
 
     uint32_t layerCount = 0;
     returnCode          = tsncTextureBundleGetNetworkLayerCount(textureBundle, &layerCount);
@@ -87,12 +95,14 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
 
     for (uint32_t currentLayerIndex = 0; currentLayerIndex < layerCount; ++currentLayerIndex)
     {
-        TsncNetworkLayer* currentLayer        = NULL;
-        uint32_t          currentLayerOutput  = 0;
-        uint32_t          currentLayerInput   = 0;
-        void*             currentLayerWeights = NULL;
-        void*             currentLayerBiases  = NULL;
-        TsncValueFormat   currentLayerFormat  = TSNC_VALUE_FORMAT_FLOAT32;
+        TsncNetworkLayer* currentLayer            = NULL;
+        uint32_t          currentLayerOutput      = 0;
+        uint32_t          currentLayerInput       = 0;
+        uint32_t          currentLayerWeightCount = 0;
+        uint32_t          currentLayerBiasCount   = 0;
+        void*             currentLayerWeights     = NULL;
+        void*             currentLayerBiases      = NULL;
+        TsncValueFormat   currentLayerFormat      = TSNC_VALUE_FORMAT_FLOAT32;
 
         // Get the layer data.
         returnCode = tsncTextureBundleGetNetworkLayerAtIndex(textureBundle, currentLayerIndex, &currentLayer);
@@ -101,6 +111,10 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         returnCode = tsncNetworkLayerGetInputCount(currentLayer, &currentLayerInput);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        returnCode = tsncNetworkLayerGetWeightCount(currentLayer, &currentLayerWeightCount);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        returnCode = tsncNetworkLayerGetBiasCount(currentLayer, &currentLayerBiasCount);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         returnCode = tsncNetworkLayerGetWeights(currentLayer, &currentLayerWeights);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
         returnCode = tsncNetworkLayerGetBiases(currentLayer, &currentLayerBiases);
@@ -108,12 +122,34 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
         returnCode = tsncNetworkLayerGetFormat(currentLayer, &currentLayerFormat);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
 
+        // Validate backing buffers, element format, and counts.
+        TSNC_RETURN_ON_ERROR(currentLayerWeights != NULL && currentLayerBiases != NULL, TSNC_ERROR_INVALID_FORMAT);
+        TSNC_RETURN_ON_ERROR(currentLayerFormat == TSNC_VALUE_FORMAT_FLOAT16 || currentLayerFormat == TSNC_VALUE_FORMAT_FLOAT32, TSNC_ERROR_INVALID_FORMAT);
+        if (currentLayerIndex > 0)
+        {
+            TSNC_RETURN_ON_ERROR(currentLayerFormat == tempContext.format, TSNC_ERROR_INVALID_FORMAT);
+        }
+
+        // Validate layer shapes fit the fixed-size CPU evaluator buffers and chain cleanly.
+        const uint32_t maxLayerInput  = (currentLayerIndex == 0) ? DECOMPRESS_MAX_INPUT_CHANNELS : DECOMPRESS_MAX_HIDDEN_CHANNELS;
+        const uint32_t maxLayerOutput = (currentLayerIndex == (layerCount - 1)) ? DECOMPRESS_MAX_OUTPUT_CHANNELS : DECOMPRESS_MAX_HIDDEN_CHANNELS;
+        TSNC_RETURN_ON_ERROR(currentLayerInput > 0 && currentLayerInput <= maxLayerInput, TSNC_ERROR_INVALID_FORMAT);
+        TSNC_RETURN_ON_ERROR(currentLayerOutput > 0 && currentLayerOutput <= maxLayerOutput, TSNC_ERROR_INVALID_FORMAT);
+        if (currentLayerIndex > 0)
+        {
+            TSNC_RETURN_ON_ERROR(currentLayerInput == tempContext.dimensions[currentLayerIndex - 1].x, TSNC_ERROR_INVALID_FORMAT);
+        }
+
+        const uint64_t requiredWeightCount = (uint64_t)currentLayerInput * (uint64_t)currentLayerOutput;
+        TSNC_RETURN_ON_ERROR((uint64_t)currentLayerWeightCount >= requiredWeightCount, TSNC_ERROR_INVALID_FORMAT);
+        TSNC_RETURN_ON_ERROR(currentLayerBiasCount >= currentLayerOutput, TSNC_ERROR_INVALID_FORMAT);
+
         // Populate the context.
-        contextPrivate->format                          = currentLayerFormat;
-        contextPrivate->dimensions[currentLayerIndex].x = currentLayerOutput;
-        contextPrivate->dimensions[currentLayerIndex].y = currentLayerInput;
-        contextPrivate->weights[currentLayerIndex]      = currentLayerWeights;
-        contextPrivate->biases[currentLayerIndex]       = currentLayerBiases;
+        tempContext.format                          = currentLayerFormat;
+        tempContext.dimensions[currentLayerIndex].x = currentLayerOutput;
+        tempContext.dimensions[currentLayerIndex].y = currentLayerInput;
+        tempContext.weights[currentLayerIndex]      = currentLayerWeights;
+        tempContext.biases[currentLayerIndex]       = currentLayerBiases;
     }
 
     uint32_t outputTextureCount = 0;
@@ -121,8 +157,9 @@ TSNC_INTERFACE tsncDecompressCreateContext(TsncTextureBundle* textureBundle, Tsn
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     TSNC_RETURN_ON_ERROR(outputTextureCount >= DECOMPRESS_OUTPUT_TEXTURE_COUNT_MIN && outputTextureCount <= DECOMPRESS_OUTPUT_TEXTURE_COUNT_MAX, TSNC_ERROR_INVALID_FORMAT);
 
-    contextPrivate->textureBundle      = textureBundle;
-    contextPrivate->outputTextureCount = outputTextureCount;
+    tempContext.textureBundle      = textureBundle;
+    tempContext.outputTextureCount = outputTextureCount;
+    *contextPrivate                = tempContext;
 
     return TSNC_OK;
 }
@@ -174,7 +211,7 @@ static TsncColorRgba8 sampleLatentTexel(LatentSampleContext* latentContext, uint
     if (latentContext->cachedBlockIndex[mipSampleIndex] != (int32_t)blockIndex)
     {
         TsncBc1Block block;
-        block.value = latentContext->mipData[mipSampleIndex][blockIndex];
+        memcpy(&block.value, (const uint8_t*)latentContext->mipData[mipSampleIndex] + ((size_t)blockIndex * sizeof(uint64_t)), sizeof(block.value));
         tsncDecodeBc1Block(&block, latentContext->cachedTexels[mipSampleIndex]);
         latentContext->cachedBlockIndex[mipSampleIndex] = (int32_t)blockIndex;
     }
@@ -343,7 +380,8 @@ TSNC_INTERFACE tsncDecompressMipLevel(TsncDecompressionContext* context, uint32_
 
     uint32_t latentCount = 0;
     returnCode           = tsncTextureBundleGetLatentCount(contextPrivate->textureBundle, &latentCount);
-    TSNC_ASSERT(returnCode == TSNC_OK);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(latentCount > 0 && latentCount <= TSNC_TEXTURE_BUNDLE_MAX_LATENTS, TSNC_ERROR_INVALID_FORMAT);
 
     TsncLatentSurface* baseLatentSurface = NULL;
     uint32_t           outputWidth       = 0;
@@ -353,17 +391,41 @@ TSNC_INTERFACE tsncDecompressMipLevel(TsncDecompressionContext* context, uint32_
     // Get the first latent image, we can use this to compute the dimensions for the
     // output textures we are producing.
     returnCode = tsncTextureBundleGetLatentSurfaceAtIndex(contextPrivate->textureBundle, 0, &baseLatentSurface);
-    TSNC_ASSERT(returnCode == TSNC_OK);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK && baseLatentSurface != NULL, TSNC_ERROR_INVALID_FORMAT);
     returnCode = tsncLatentSurfaceGetWidth(baseLatentSurface, &outputWidth);
-    TSNC_ASSERT(returnCode == TSNC_OK);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = tsncLatentSurfaceGetHeight(baseLatentSurface, &outputHeight);
-    TSNC_ASSERT(returnCode == TSNC_OK);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = tsncLatentSurfaceGetMipCount(baseLatentSurface, &outputMipCount);
-    TSNC_ASSERT(returnCode == TSNC_OK);
+    TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(outputWidth > 0 && outputHeight > 0 && outputMipCount > 0, TSNC_ERROR_INVALID_FORMAT);
     TSNC_RETURN_ON_ERROR(mipLevel < outputMipCount, TSNC_ERROR_OUT_OF_BOUNDS);
+
+    for (uint32_t currentLatentIndex = 0; currentLatentIndex < latentCount; ++currentLatentIndex)
+    {
+        TsncLatentSurface* currentLatentSurface = NULL;
+        uint32_t           latentWidth          = 0;
+        uint32_t           latentHeight         = 0;
+        uint32_t           latentMipCount       = 0;
+        void*              latentMipData        = NULL;
+
+        returnCode = tsncTextureBundleGetLatentSurfaceAtIndex(contextPrivate->textureBundle, currentLatentIndex, &currentLatentSurface);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK && currentLatentSurface != NULL, TSNC_ERROR_INVALID_FORMAT);
+        returnCode = tsncLatentSurfaceGetWidth(currentLatentSurface, &latentWidth);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        returnCode = tsncLatentSurfaceGetHeight(currentLatentSurface, &latentHeight);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        returnCode = tsncLatentSurfaceGetMipCount(currentLatentSurface, &latentMipCount);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+        TSNC_RETURN_ON_ERROR(latentWidth > 0 && latentHeight > 0 && latentMipCount > 0, TSNC_ERROR_INVALID_FORMAT);
+        returnCode = tsncLatentSurfaceGetDataForMipLevel(currentLatentSurface, 0, &latentMipData);
+        TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK && latentMipData != NULL, TSNC_ERROR_INVALID_FORMAT);
+    }
 
     const uint32_t currentMipWidth          = TSNC_MAX(outputWidth >> mipLevel, 1);
     const uint32_t currentMipHeight         = TSNC_MAX(outputHeight >> mipLevel, 1);
+    const uint64_t requiredBufferSize       = (uint64_t)currentMipWidth * (uint64_t)currentMipHeight * sizeof(uint32_t);
+    TSNC_RETURN_ON_ERROR((uint64_t)bufferSize >= requiredBufferSize, TSNC_ERROR_NOT_ENOUGH_MEMORY);
     const uint32_t currentOutputBlockWidth  = TSNC_ALIGN_UP(currentMipWidth, TSNC_BC1_BLOCK_WIDTH) / TSNC_BC1_BLOCK_WIDTH;
     const uint32_t currentOutputBlockHeight = TSNC_ALIGN_UP(currentMipHeight, TSNC_BC1_BLOCK_HEIGHT) / TSNC_BC1_BLOCK_HEIGHT;
     const uint32_t blockCount               = TSNC_MAX(currentOutputBlockWidth, 1) * TSNC_MAX(currentOutputBlockHeight, 1);
@@ -398,6 +460,7 @@ TSNC_INTERFACE tsncDecompressBlockBC1(TsncDecompressionContext* context,
                                       TsncColorRgba8            outPixels[TSNC_TEXTURE_BUNDLE_MAX_LATENTS * TSNC_BC1_BLOCK_PIXELS])
 {
     TSNC_RETURN_ON_ERROR(context, TSNC_ERROR_NULL_POINTER);
+    TSNC_RETURN_ON_ERROR(outPixels, TSNC_ERROR_NULL_POINTER);
 
     TsncDecompressionContext_Private* contextPrivate = (TsncDecompressionContext_Private*)context;
 
@@ -436,6 +499,7 @@ TSNC_INTERFACE tsncDecompressPixelUncompressed(TsncDecompressionContext* context
                                                TsncColorRgba8*           out3)
 {
     TSNC_RETURN_ON_ERROR(context, TSNC_ERROR_NULL_POINTER);
+    TSNC_RETURN_ON_ERROR(out0 && out1 && out2 && out3, TSNC_ERROR_NULL_POINTER);
 
     TsncDecompressionContext_Private* contextPrivate = (TsncDecompressionContext_Private*)context;
 
